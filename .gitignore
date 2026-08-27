@@ -13,4 +13,6 @@ __pycache__/
 
 # Vector store / local data
 chroma_db/
+askmydocs.db
 *.sqlite3
+*.db

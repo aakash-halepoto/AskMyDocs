@@ -1,12 +1,18 @@
 """
 Streamlit frontend for AskMyDocs — a multi-document RAG chat system.
 
-All RAG logic lives in the FastAPI backend. This client only talks to it over
-HTTP. Expected endpoints:
+Conversations live on the backend. Each chat owns its own uploaded documents and
+its message history; deleting a chat removes both. All RAG logic is server-side.
 
-    GET  {BACKEND_URL}/health  -> {"status": "ok", "chunks": int, "files": {name: count}}
-    POST {BACKEND_URL}/upload  -> {"status": "ok", "indexed": int, "files": [...]}
-    POST {BACKEND_URL}/chat    -> {"answer": str, "sources": [{source, page, snippet}]}
+Backend endpoints used:
+    GET    /health
+    GET    /chats                         -> [chat summaries]
+    POST   /chats            {title?}      -> chat
+    GET    /chats/{id}                     -> chat + documents + messages + stats
+    DELETE /chats/{id}
+    POST   /chats/{id}/upload   (multipart "files")
+    DELETE /chats/{id}/documents/{doc_id}
+    POST   /chats/{id}/chat    {question}  -> {answer, sources}
 
 Run with:  streamlit run src/askmydocs/app.py
 """
@@ -22,16 +28,10 @@ import streamlit as st
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-# --------------------------------------------------------------------------
-# Config
-# --------------------------------------------------------------------------
 BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
-HEALTH_ENDPOINT = f"{BACKEND_URL}/health"
-UPLOAD_ENDPOINT = f"{BACKEND_URL}/upload"
-CHAT_ENDPOINT = f"{BACKEND_URL}/chat"
-CHAT_TIMEOUT = 180  # seconds — LLM calls can be slow
+CHAT_TIMEOUT = 180
 UPLOAD_TIMEOUT = 300
-HEALTH_TIMEOUT = 4
+DEFAULT_TIMEOUT = 10
 
 st.set_page_config(
     page_title="AskMyDocs",
@@ -40,36 +40,29 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# --------------------------------------------------------------------------
-# Styling — minimal, restrained
-# --------------------------------------------------------------------------
 st.markdown(
     """
     <style>
       .block-container { padding-top: 2.5rem; max-width: 820px; }
       #MainMenu, footer, header { visibility: hidden; }
       .amd-title { font-size: 1.5rem; font-weight: 650; letter-spacing: -0.01em; margin: 0; }
-      .amd-sub   { color: var(--text-color-secondary, #6b7280); font-size: 0.9rem; margin-top: .15rem; }
-      .amd-pill  { display: inline-flex; align-items: center; gap: .4rem;
-                   font-size: .8rem; padding: .2rem .6rem; border-radius: 999px;
+      .amd-pill  { display: inline-flex; align-items: center; gap: .4rem; font-size: .8rem;
+                   padding: .2rem .6rem; border-radius: 999px;
                    border: 1px solid rgba(128,128,128,.25); }
       .amd-dot   { width: .5rem; height: .5rem; border-radius: 999px; display: inline-block; }
-      .amd-ok    { background: #16a34a; }
-      .amd-bad   { background: #dc2626; }
-      .amd-warn  { background: #d97706; }
+      .amd-ok { background: #16a34a; } .amd-bad { background: #dc2626; } .amd-warn { background: #d97706; }
       .amd-src   { font-size: .82rem; line-height: 1.4; padding: .5rem .7rem;
                    border-left: 2px solid rgba(128,128,128,.35); margin: .35rem 0;
                    background: rgba(128,128,128,.06); border-radius: 4px; }
-      .amd-src b { font-weight: 600; }
-      .stChatInput { border-radius: 10px; }
-      div[data-testid="stFileUploaderDropzone"] { padding: 1rem; }
+      section[data-testid="stSidebar"] .stButton button { text-align: left; }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
+
 # --------------------------------------------------------------------------
-# HTTP session with retries
+# HTTP
 # --------------------------------------------------------------------------
 @st.cache_resource
 def _session() -> requests.Session:
@@ -78,7 +71,7 @@ def _session() -> requests.Session:
         total=2,
         backoff_factor=0.5,
         status_forcelist=(502, 503, 504),
-        allowed_methods=frozenset(["GET", "POST"]),
+        allowed_methods=frozenset(["GET", "POST", "DELETE", "PATCH"]),
     )
     adapter = HTTPAdapter(max_retries=retry)
     s.mount("http://", adapter)
@@ -86,65 +79,49 @@ def _session() -> requests.Session:
     return s
 
 
-def check_health() -> dict[str, Any]:
-    """Return {'up': bool, 'chunks': int, 'files': dict, 'error': str|None}."""
+class ApiError(Exception):
+    pass
+
+
+def api(method: str, path: str, **kw) -> Any:
+    kw.setdefault("timeout", DEFAULT_TIMEOUT)
     try:
-        r = _session().get(HEALTH_ENDPOINT, timeout=HEALTH_TIMEOUT)
+        r = _session().request(method, f"{BACKEND_URL}{path}", **kw)
         r.raise_for_status()
-        data = r.json()
-        return {
-            "up": True,
-            "chunks": int(data.get("chunks", 0)),
-            "files": dict(data.get("files", {})),
-            "error": None,
-        }
-    except requests.exceptions.RequestException as e:
-        return {"up": False, "chunks": 0, "files": {}, "error": str(e)}
+        return r.json() if r.content else None
+    except requests.exceptions.ConnectionError as e:
+        raise ApiError(f"Cannot reach the backend at {BACKEND_URL}.") from e
+    except requests.exceptions.Timeout as e:
+        raise ApiError("The backend took too long to respond.") from e
+    except requests.exceptions.HTTPError as e:
+        detail = str(e)
+        if e.response is not None:
+            try:
+                detail = e.response.json().get("detail", e.response.text)
+            except Exception:  # noqa: BLE001
+                detail = e.response.text[:300]
+        raise ApiError(f"Backend error: {detail}") from e
 
 
-def upload_files(files) -> dict:
-    multipart = [
-        ("files", (f.name, f.getvalue(), f.type or "application/octet-stream"))
-        for f in files
-    ]
-    r = _session().post(UPLOAD_ENDPOINT, files=multipart, timeout=UPLOAD_TIMEOUT)
-    r.raise_for_status()
-    return r.json()
-
-
-def ask_question(question: str, history: list[dict]) -> dict:
-    payload = {
-        "question": question,
-        "history": [{"role": m["role"], "content": m["content"]} for m in history],
-    }
-    r = _session().post(CHAT_ENDPOINT, json=payload, timeout=CHAT_TIMEOUT)
-    r.raise_for_status()
-    return r.json()
-
-
-def _http_error_message(e: requests.exceptions.HTTPError) -> str:
-    resp = e.response
-    if resp is None:
-        return str(e)
-    detail = resp.text
+def backend_up() -> bool:
     try:
-        detail = resp.json().get("detail", detail)
-    except Exception:  # noqa: BLE001
-        pass
-    return f"Backend error {resp.status_code}: {str(detail)[:300]}"
+        api("GET", "/health", timeout=4)
+        return True
+    except ApiError:
+        return False
 
 
 # --------------------------------------------------------------------------
-# Session state
+# State
 # --------------------------------------------------------------------------
-if "messages" not in st.session_state:
-    st.session_state.messages = []  # {role, content, sources}
+if "chat_id" not in st.session_state:
+    st.session_state.chat_id = None
 if "pending" not in st.session_state:
-    st.session_state.pending = None  # question awaiting an answer
-if "health" not in st.session_state:
-    st.session_state.health = check_health()
+    st.session_state.pending = None
+if "confirm_delete" not in st.session_state:
+    st.session_state.confirm_delete = None
 
-health = st.session_state.health
+up = backend_up()
 
 
 # --------------------------------------------------------------------------
@@ -153,16 +130,8 @@ health = st.session_state.health
 def render_sources(sources: list[dict]) -> None:
     if not sources:
         return
-    seen: set[tuple] = set()
-    unique = []
-    for s in sources:
-        key = (s.get("source"), s.get("page"))
-        if key in seen:
-            continue
-        seen.add(key)
-        unique.append(s)
-    with st.expander(f"Sources · {len(unique)}"):
-        for i, s in enumerate(unique, 1):
+    with st.expander(f"Sources · {len(sources)}"):
+        for i, s in enumerate(sources, 1):
             name = s.get("source", "unknown")
             page = s.get("page")
             loc = f" · p.{page}" if page is not None else ""
@@ -173,155 +142,175 @@ def render_sources(sources: list[dict]) -> None:
             )
 
 
-def status_pill(h: dict) -> str:
-    if not h["up"]:
-        return '<span class="amd-pill"><span class="amd-dot amd-bad"></span>Backend offline</span>'
-    if h["chunks"] == 0:
-        return '<span class="amd-pill"><span class="amd-dot amd-warn"></span>Connected · no documents</span>'
-    n = len(h["files"])
-    return (
-        f'<span class="amd-pill"><span class="amd-dot amd-ok"></span>'
-        f'Connected · {n} doc{"s" if n != 1 else ""} · {h["chunks"]} chunks</span>'
-    )
-
-
 # --------------------------------------------------------------------------
-# Sidebar
+# Sidebar — chat list & documents
 # --------------------------------------------------------------------------
 with st.sidebar:
-    st.markdown("### Documents")
+    st.markdown("### Chats")
 
-    if st.button("↻ Refresh status", use_container_width=True):
-        st.session_state.health = check_health()
-        st.rerun()
+    if not up:
+        st.error("Backend offline.")
+        st.caption(f"`{BACKEND_URL}`")
+        if st.button("↻ Retry", use_container_width=True):
+            st.rerun()
+        st.stop()
 
-    uploaded = st.file_uploader(
-        "Add PDFs",
-        type=["pdf"],
-        accept_multiple_files=True,
-        label_visibility="collapsed",
-    )
-
-    if st.button(
-        "Index documents",
-        type="primary",
-        use_container_width=True,
-        disabled=not uploaded or not health["up"],
-    ):
-        with st.spinner("Uploading and indexing…"):
-            try:
-                result = upload_files(uploaded)
-                st.session_state.health = check_health()
-                st.toast(
-                    f"Indexed {result.get('indexed', '?')} chunk(s) "
-                    f"from {len(uploaded)} file(s).",
-                    icon="✅",
-                )
-                st.rerun()
-            except requests.exceptions.ConnectionError:
-                st.error("Could not reach the backend. Is it running?")
-            except requests.exceptions.Timeout:
-                st.error("Upload timed out. Try fewer or smaller files.")
-            except requests.exceptions.HTTPError as e:
-                st.error(_http_error_message(e))
-            except Exception as e:  # noqa: BLE001
-                st.error(f"Something went wrong: {e}")
-
-    if health["files"]:
-        st.markdown("###### Indexed")
-        for name, count in sorted(health["files"].items()):
-            st.markdown(f"- {name}  ·  `{count}`")
-    elif health["up"]:
-        st.caption("No documents indexed yet.")
-
-    st.divider()
-    if st.button("Clear chat", use_container_width=True, disabled=not st.session_state.messages):
-        st.session_state.messages = []
+    if st.button("＋  New chat", use_container_width=True, type="primary"):
+        chat = api("POST", "/chats", json={})
+        st.session_state.chat_id = chat["id"]
         st.session_state.pending = None
         st.rerun()
 
-    st.caption(f"Backend: `{BACKEND_URL}`")
+    chats = api("GET", "/chats") or []
+    if st.session_state.chat_id not in {c["id"] for c in chats}:
+        st.session_state.chat_id = chats[0]["id"] if chats else None
+
+    for c in chats:
+        active = c["id"] == st.session_state.chat_id
+        row, delcol = st.columns([0.82, 0.18])
+        label = ("● " if active else "") + (c["title"] or "New chat")
+        if row.button(label, key=f"sel_{c['id']}", use_container_width=True):
+            st.session_state.chat_id = c["id"]
+            st.session_state.pending = None
+            st.session_state.confirm_delete = None
+            st.rerun()
+        if delcol.button("🗑", key=f"del_{c['id']}", help="Delete this chat"):
+            st.session_state.confirm_delete = c["id"]
+            st.rerun()
+        row.caption(f"{c['document_count']} docs · {c['message_count']} msgs")
+
+    if st.session_state.confirm_delete:
+        cid = st.session_state.confirm_delete
+        st.warning("Delete this chat and all its documents?")
+        yes, no = st.columns(2)
+        if yes.button("Delete", key="confirm_yes", use_container_width=True):
+            api("DELETE", f"/chats/{cid}")
+            if st.session_state.chat_id == cid:
+                st.session_state.chat_id = None
+            st.session_state.confirm_delete = None
+            st.toast("Chat deleted.", icon="🗑")
+            st.rerun()
+        if no.button("Cancel", key="confirm_no", use_container_width=True):
+            st.session_state.confirm_delete = None
+            st.rerun()
+
+    # -- documents for the active chat --
+    chat = None
+    if st.session_state.chat_id:
+        try:
+            chat = api("GET", f"/chats/{st.session_state.chat_id}")
+        except ApiError:
+            st.session_state.chat_id = None
+
+    if chat:
+        st.divider()
+        st.markdown("### Documents")
+        uploaded = st.file_uploader(
+            "Add PDFs",
+            type=["pdf"],
+            accept_multiple_files=True,
+            label_visibility="collapsed",
+            key=f"upl_{chat['id']}",
+        )
+        if st.button(
+            "Index documents",
+            type="primary",
+            use_container_width=True,
+            disabled=not uploaded,
+        ):
+            with st.spinner("Uploading and indexing…"):
+                try:
+                    multipart = [
+                        ("files", (f.name, f.getvalue(), f.type or "application/pdf"))
+                        for f in uploaded
+                    ]
+                    res = api(
+                        "POST",
+                        f"/chats/{chat['id']}/upload",
+                        files=multipart,
+                        timeout=UPLOAD_TIMEOUT,
+                    )
+                    st.toast(f"Indexed {res['indexed']} chunk(s).", icon="✅")
+                    st.rerun()
+                except ApiError as e:
+                    st.error(str(e))
+
+        for d in chat["documents"]:
+            fcol, xcol = st.columns([0.82, 0.18])
+            fcol.markdown(f"- {d['filename']}  ·  `{d['chunks']}`")
+            if xcol.button("✕", key=f"docdel_{d['id']}", help="Remove document"):
+                api("DELETE", f"/chats/{chat['id']}/documents/{d['id']}")
+                st.toast("Document removed.", icon="🗑")
+                st.rerun()
+        if not chat["documents"]:
+            st.caption("No documents in this chat yet.")
 
 
 # --------------------------------------------------------------------------
-# Header
+# Main
 # --------------------------------------------------------------------------
 st.markdown('<p class="amd-title">📄 AskMyDocs</p>', unsafe_allow_html=True)
-st.markdown(status_pill(health), unsafe_allow_html=True)
+
+if not st.session_state.chat_id or chat is None:
+    st.markdown(
+        '<span class="amd-pill"><span class="amd-dot amd-ok"></span>Connected</span>',
+        unsafe_allow_html=True,
+    )
+    st.info("Create a chat from the sidebar to get started.", icon="💬")
+    st.stop()
+
+n_docs = len(chat["documents"])
+n_chunks = chat.get("stats", {}).get("chunks", 0)
+st.markdown(
+    f'<span class="amd-pill"><span class="amd-dot '
+    f'{"amd-ok" if n_docs else "amd-warn"}"></span>'
+    f'{chat["title"]} · {n_docs} doc{"s" if n_docs != 1 else ""} · {n_chunks} chunks'
+    "</span>",
+    unsafe_allow_html=True,
+)
 st.write("")
 
-# --------------------------------------------------------------------------
-# Guidance banners
-# --------------------------------------------------------------------------
-if not health["up"]:
-    st.error(
-        f"**Backend offline.** Can't reach `{BACKEND_URL}`.\n\n"
-        "Start it with `uv run askmydocs`, then hit **Refresh status**.",
-        icon="🔌",
-    )
-elif health["chunks"] == 0:
-    st.info("Upload one or more PDFs from the sidebar to start asking questions.", icon="📎")
+if n_docs == 0:
+    st.info("Upload a PDF into this chat from the sidebar to start asking questions.", icon="📎")
 
-# --------------------------------------------------------------------------
-# Chat history
-# --------------------------------------------------------------------------
-for msg in st.session_state.messages:
-    with st.chat_message(msg["role"]):
-        st.markdown(msg["content"])
-        render_sources(msg.get("sources") or [])
+for m in chat["messages"]:
+    with st.chat_message(m["role"]):
+        st.markdown(m["content"])
+        render_sources(m.get("sources") or [])
 
-# --------------------------------------------------------------------------
-# Handle a pending question (rendered on the rerun after submit)
-# --------------------------------------------------------------------------
+# pending question
 if st.session_state.pending:
     question = st.session_state.pending
+    with st.chat_message("user"):
+        st.markdown(question)
     with st.chat_message("assistant"):
-        placeholder = st.empty()
         started = time.time()
-        with placeholder.container():
-            st.markdown("_Thinking…_")
-        try:
-            data = ask_question(question, st.session_state.messages[:-1])
-            answer = data.get("answer") or "_No answer returned._"
-            sources = data.get("sources") or []
-        except requests.exceptions.ConnectionError:
-            answer, sources = "⚠️ Lost connection to the backend.", []
-            st.session_state.health = check_health()
-        except requests.exceptions.Timeout:
-            answer, sources = (
-                f"⚠️ The request timed out after {CHAT_TIMEOUT}s.",
-                [],
-            )
-        except requests.exceptions.HTTPError as e:
-            answer, sources = f"⚠️ {_http_error_message(e)}", []
-        except Exception as e:  # noqa: BLE001
-            answer, sources = f"⚠️ Something went wrong: {e}", []
-
-        elapsed = time.time() - started
-        placeholder.markdown(answer)
+        with st.spinner("Thinking…"):
+            try:
+                data = api(
+                    "POST",
+                    f"/chats/{chat['id']}/chat",
+                    json={"question": question},
+                    timeout=CHAT_TIMEOUT,
+                )
+                answer = data.get("answer") or "_No answer returned._"
+                sources = data.get("sources") or []
+                err = False
+            except ApiError as e:
+                answer, sources, err = f"⚠️ {e}", [], True
+        st.markdown(answer)
         render_sources(sources)
-        if not answer.startswith("⚠️"):
-            st.caption(f"{elapsed:.1f}s")
-
-    st.session_state.messages.append(
-        {"role": "assistant", "content": answer, "sources": sources}
-    )
+        if not err:
+            st.caption(f"{time.time() - started:.1f}s")
     st.session_state.pending = None
     st.rerun()
 
-# --------------------------------------------------------------------------
-# Chat input
-# --------------------------------------------------------------------------
-disabled = not health["up"] or health["chunks"] == 0 or bool(st.session_state.pending)
-placeholder_text = (
-    "Start the backend to chat"
-    if not health["up"]
-    else "Index a document to chat"
-    if health["chunks"] == 0
-    else "Ask a question about your documents…"
+disabled = n_docs == 0 or bool(st.session_state.pending)
+placeholder = (
+    "Add a document to this chat first"
+    if n_docs == 0
+    else "Ask a question about this chat's documents…"
 )
-
-if prompt := st.chat_input(placeholder_text, disabled=disabled):
-    st.session_state.messages.append({"role": "user", "content": prompt, "sources": None})
+if prompt := st.chat_input(placeholder, disabled=disabled):
     st.session_state.pending = prompt
     st.rerun()
