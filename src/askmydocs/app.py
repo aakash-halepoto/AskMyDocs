@@ -37,14 +37,14 @@ st.set_page_config(
     page_title="AskMyDocs",
     page_icon="📄",
     layout="centered",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="auto",
 )
 
 st.markdown(
     """
     <style>
       .block-container { padding-top: 2.5rem; max-width: 820px; }
-      #MainMenu, footer, header { visibility: hidden; }
+      footer { visibility: hidden; }
       .amd-title { font-size: 1.5rem; font-weight: 650; letter-spacing: -0.01em; margin: 0; }
       .amd-pill  { display: inline-flex; align-items: center; gap: .4rem; font-size: .8rem;
                    padding: .2rem .6rem; border-radius: 999px;
