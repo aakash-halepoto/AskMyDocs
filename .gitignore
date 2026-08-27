@@ -1,0 +1,16 @@
+# Environments & secrets
+.venv/
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Vector store / local data
+chroma_db/
+*.sqlite3
